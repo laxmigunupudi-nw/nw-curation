@@ -2874,28 +2874,31 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
   // Show closing screen — auto-submitted, show scores
   // Bounding-box contests: the person's box counts over all the images they answered (the same counts the results view adds up),
   // shown on the result screens instead of "correct answer boxes", which for whole images would almost always be 0.
+  // Every image dealt to the person counts: an image left unanswered counts as all its boxes missed (as in the results view).
   const boxSummary=(()=>{
-    let k=null, sc=null, images=0;
+    let k=null, sc=null, images=0, done=0;
     items.forEach(item=>{
       const t=tasks[item.id]; const ans=(t&&answers[t.id])||answers[item.id]||{};
       (fields[item.domain_items?.domain_id]||[]).filter(f=>f.field_role==="curate"&&isBboxField(f)&&isIouType(f.comparison_type)).forEach(f=>{
         const v=ans[f.field_name], g=String(item.domain_items?.json_value?.[f.field_name]??"");
-        if ((!v&&v!==0)||!g) return;
-        const schema=parseSchema(f.dropdown_values); const c=boxCounts(v,g,f.comparison_type,schema).box_counts;
-        k=k||{g:0,f:0,e:0,c:0,a:0,t:0}; for (const x in k) k[x]+=c[x]; sc=sc||schema.scoring; images++;
+        if (!g) return;
+        const answered=!!v||v===0;
+        const schema=parseSchema(f.dropdown_values); const c=boxCounts(answered?v:"",g,f.comparison_type,schema).box_counts;
+        k=k||{g:0,f:0,e:0,c:0,a:0,t:0}; for (const x in k) k[x]+=c[x]; sc=sc||schema.scoring; images++; if (answered) done++;
       });
     });
-    return k?{...k,images,sc,parts:weightedScore(k,sc)}:null;
+    return k?{...k,images,done,sc,parts:weightedScore(k,sc)}:null;
   })();
   const pc=v=>v===null||v===undefined?"—":`${Math.round(v*1000)/10}%`;
   const scoreTiles=score=>boxSummary
-    ?[{v:boxSummary.images,l:"Images done"},{v:`${boxSummary.f}/${boxSummary.g}`,l:"Boxes found"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}]
+    ?[{v:`${boxSummary.done}/${boxSummary.images}`,l:"Images done"},{v:`${boxSummary.f}/${boxSummary.g}`,l:"Boxes found"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}]
     :[{v:score.tasks_submitted,l:"Tasks done"},{v:`${score.correct_attributes}/${score.total_attributes}`,l:"Correct attrs"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}];
   const boxBreakdown=()=>boxSummary&&(
     <div className="xs" style={{margin:"-14px 0 20px",lineHeight:1.7,textAlign:"center"}}>
       <div><b>Boxes</b> {pc(boxSummary.parts.boxes)} <span className="m3">({boxSummary.f} of {boxSummary.g} found{boxSummary.e>0?`, ${boxSummary.e} extra`:""})</span>
         {" · "}<b>Classes</b> {pc(boxSummary.parts.classes)} <span className="m3">({boxSummary.c} of {boxSummary.g} right)</span>
         {boxSummary.t>0&&<>{" · "}<b>Attributes</b> {pc(boxSummary.parts.attributes)} <span className="m3">({boxSummary.a} of {boxSummary.t} right)</span></>}</div>
+      {boxSummary.done<boxSummary.images&&<div className="m3">Images not answered count as all their boxes missed.</div>}
       <div className="m3">Accuracy = {boxSummary.sc.wb}% Boxes + {boxSummary.sc.wc}% Classes + {boxSummary.sc.wa}% Attributes; each extra box costs {boxSummary.sc.p} of a box.</div>
     </div>
   );
