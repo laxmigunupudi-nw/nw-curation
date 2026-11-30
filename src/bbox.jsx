@@ -168,10 +168,14 @@ const colourOf = (label, labels) => {
   return PALETTE[(i < 0 ? labels.length : i) % PALETTE.length];
 };
 
+// Loading state of a picture. A picture already in the browser's cache can finish loading before React's effects run,
+// so the state is reset only when the link really changes, and an already-loaded picture is marked ready at once.
 function useImageStatus(url) {
   const [st, setSt] = useState("loading");
-  useEffect(() => { setSt("loading"); }, [url]);
-  return [st, setSt];
+  const prev = useRef(url);
+  useEffect(() => { if (prev.current !== url) { prev.current = url; setSt("loading"); } }, [url]);
+  const imgRef = el => { if (el && el.complete && el.naturalWidth > 0) setSt(s => s === "ready" ? s : "ready"); };
+  return [st, setSt, imgRef];
 }
 
 // A scrollable, zoomable picture with an SVG layer on top. Ctrl (or ⌘) + mouse wheel zooms at the pointer.
@@ -233,7 +237,7 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
   const [draft, setDraft] = useState(null);
   const [pan, setPan] = useState(false);
   const [space, setSpace] = useState(false);
-  const [imgSt, setImgSt] = useImageStatus(imageUrl);
+  const [imgSt, setImgSt, imgRef] = useImageStatus(imageUrl);
   const [disp, setDisp] = useState({ w: 1, h: 1 });
   const { zoom, zoomTo, vp } = useZoom();
   const svgRef = useRef(null);
@@ -277,10 +281,12 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
     e.preventDefault(); e.stopPropagation();
     svgRef.current.setPointerCapture?.(e.pointerId);
     const p = pt(e);
+    // Only the selected box can be moved. Pressing on any other box starts a NEW box (objects overlap in busy scenes);
+    // a click there without dragging just selects that box.
+    if (mode === "move" && i !== sel) { mode = "new"; }
     if (mode === "new") {
       if (!label) return;
-      setSel(-1);
-      drag.current = { mode, start: p };
+      drag.current = { mode, start: p, clicked: i };
       setDraft({ label, x: p.x, y: p.y, w: 0, h: 0 });
     } else {
       setSel(i);
@@ -316,6 +322,7 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
     if (d.mode === "new") {
       const b = draft; setDraft(null);
       if (b && b.w * disp.w >= MIN_PX && b.h * disp.h >= MIN_PX) { const next = [...boxes, { ...b, label, attrs: {} }]; commit(next); setSel(next.length - 1); }
+      else setSel(d.clicked ?? -1);   // a click without a drag: select the box under the pointer, or nothing
       return;
     }
     const b = boxes[d.i];
@@ -382,7 +389,7 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
           {imgSt === "failed" && <div className="xs" style={{ color: "var(--red)", padding: 8 }}>Could not load this image. <a href={imageUrl} target="_blank" rel="noreferrer">Open it in a new tab</a>.</div>}
           <div ref={vp} style={{ overflow: "auto", maxHeight: "72vh", border: "1px solid var(--border)", borderRadius: 6, background: "#111", display: imgSt === "ready" ? "block" : "none" }}>
             <div style={{ position: "relative", width: `${zoom * 100}%`, lineHeight: 0, userSelect: "none" }}>
-              <img src={imageUrl} alt="" draggable={false} onLoad={() => { setImgSt("ready"); onImageDone && onImageDone(); }} onError={() => { setImgSt("failed"); onImageDone && onImageDone(); }}
+              <img ref={imgRef} src={imageUrl} alt="" draggable={false} onLoad={() => { setImgSt("ready"); onImageDone && onImageDone(); }} onError={() => { setImgSt("failed"); onImageDone && onImageDone(); }}
                 style={{ width: "100%", display: "block" }} />
               {imgSt === "ready" && (
                 <svg ref={svgRef} viewBox="0 0 100 100" preserveAspectRatio="none"
@@ -394,7 +401,7 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
                       <g key={i}>
                         <rect x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100} fill={c} fillOpacity={on ? 0.25 : 0.06}
                           stroke={on ? "#fff" : c} strokeWidth={on ? 2.5 : 1.5} vectorEffect="non-scaling-stroke"
-                          style={{ cursor: pan || space ? "inherit" : disabled ? "pointer" : "move" }} onPointerDown={e => down(e, "move", i)} />
+                          style={{ cursor: pan || space ? "inherit" : disabled ? "pointer" : on ? "move" : "crosshair" }} onPointerDown={e => down(e, "move", i)} />
                         {on && <rect x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100} fill="none" stroke={c} strokeWidth={1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />}
                         {on && !disabled && handles(b) && [["nw", b.x, b.y], ["ne", b.x + b.w, b.y], ["sw", b.x, b.y + b.h], ["se", b.x + b.w, b.y + b.h]].map(([m, px, py]) => (
                           <rect key={m} x={px * 100 - hx / 2} y={py * 100 - hy / 2} width={hx} height={hy} fill="#fff" stroke={c} strokeWidth={1.5}
@@ -449,7 +456,7 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
           <div style={{ marginTop: 8 }}>
             <div className="xs m3" style={{ marginBottom: 4 }}>
               {boxes.length === 0
-                ? (answered ? "Answer saved: nothing to mark in this image." : disabled ? "No boxes drawn." : "Drag on the image to draw a box. Click a box to select it, drag it to move it, drag a corner to resize it. Hold the space bar (or use Move picture) to move around when zoomed in.")
+                ? (answered ? "Answer saved: nothing to mark in this image." : disabled ? "No boxes drawn." : "Drag on the image to draw a box. Click a box to select it; then drag it to move it, or drag a corner to resize it. Dragging on an unselected box draws a new box. Hold the space bar (or use Move picture) to move around when zoomed in.")
                 : <>{boxes.length} box{boxes.length === 1 ? "" : "es"}{needAttrs > 0 && <span style={{ color: "var(--red)", fontWeight: 600 }}> · {needAttrs} still need attributes</span>}. Click one to {disabled ? "see" : "edit"} it.</>}
             </div>
             {boxes.length > 0 && (
@@ -524,7 +531,7 @@ const show = v => Array.isArray(v) ? v.join(", ") : (v === undefined || v === nu
 export function BboxCompare({ imageUrl, userValue, goldenValue, dropdownValues, comparisonType, showMatch = true }) {
   const schema = parseSchema(dropdownValues);
   const labels = schema.classes.map(c => c.name);
-  const [st, setSt] = useImageStatus(imageUrl);
+  const [st, setSt, imgRef] = useImageStatus(imageUrl);
   const { zoom, zoomTo, vp } = useZoom();
   const [view, setView] = useState("both");
   const [filter, setFilter] = useState("mistakes");
@@ -576,7 +583,7 @@ export function BboxCompare({ imageUrl, userValue, goldenValue, dropdownValues, 
         <div ref={vp} style={{ overflow: "auto", maxHeight: "70vh", border: "1px solid var(--border)", borderRadius: 6, background: "#111" }}>
           <div style={{ position: "relative", width: `${zoom * 100}%`, lineHeight: 0 }}>
             {st === "failed" && <div className="xs" style={{ color: "var(--red)", lineHeight: 1.4, padding: 8 }}>Could not load this image.</div>}
-            <img src={imageUrl} alt="" draggable={false} onLoad={() => setSt("ready")} onError={() => setSt("failed")}
+            <img ref={imgRef} src={imageUrl} alt="" draggable={false} onLoad={() => setSt("ready")} onError={() => setSt("failed")}
               style={{ width: "100%", display: st === "ready" ? "block" : "none" }} />
             {st === "ready" && (
               <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
