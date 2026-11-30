@@ -479,59 +479,192 @@ export function BboxField({ fieldDef, imageUrl, initialValue, disabled, onSave, 
   );
 }
 
-// ── Read-only view: the correct boxes (dashed) and the person's boxes (solid) ──
-// showMatch=false (scores later): no colours for right/wrong and no figures.
+// ── Box-by-box feedback: one row per box, saying what is right and what is wrong ──
+// kind: "right" (found, right class, all attributes right), "attrs" (found, right class, some attributes wrong),
+//       "class" (found, wrong class), "missed" (a correct box nobody drew), "extra" (a drawn box that matches no correct box)
+export function compareBoxes(uv, gv, ct, schema = { classes: [] }) {
+  const u = parseBoxes(uv) || [], g = parseBoxes(gv) || [];
+  const t = iouThreshold(ct);
+  const pairs = matchBoxes(u, g, t);
+  const byU = new Map(pairs.map(p => [p.u, p])), byG = new Map(pairs.map(p => [p.g, p]));
+  const best = (b, list) => list.reduce((acc, x, k) => { const v = iou(b, x); return v > acc.v ? { k, v } : acc; }, { k: -1, v: 0 });
+  const rows = [];
+  g.forEach((gb, j) => {
+    const p = byG.get(j);
+    if (!p) { const bu = best(gb, u); rows.push({ kind: "missed", g: j, u: null, iou: bu.v, near: bu.k, gLabel: gb.label }); return; }
+    const ub = u[p.u];
+    const right = norm(ub.label) === norm(gb.label);
+    const attrs = attrsOf(schema, gb).map(a => ({ name: a, mine: findAttr(ub.attrs, a), correct: findAttr(gb.attrs, a) }))
+      .map(x => ({ ...x, ok: right && normVal(x.mine) === normVal(x.correct) }));
+    const kind = !right ? "class" : attrs.some(a => !a.ok) ? "attrs" : "right";
+    rows.push({ kind, g: j, u: p.u, iou: p.iou, gLabel: gb.label, uLabel: ub.label, attrs });
+  });
+  u.forEach((ub, i) => {
+    if (byU.has(i)) return;
+    const bg = best(ub, g);
+    rows.push({ kind: "extra", g: null, u: i, iou: bg.v, near: bg.k, uLabel: ub.label });
+  });
+  const order = { class: 0, missed: 1, extra: 2, attrs: 3, right: 4 };
+  rows.sort((a, b) => order[a.kind] - order[b.kind] || (a.g ?? 1e9) - (b.g ?? 1e9) || (a.u ?? 1e9) - (b.u ?? 1e9));
+  return { rows, threshold: t, u, g };
+}
+
+const KIND = {
+  right:  { text: "Right",            colour: "#16a34a" },
+  attrs:  { text: "Attributes wrong", colour: "#ca8a04" },
+  class:  { text: "Wrong class",      colour: "#ea580c" },
+  missed: { text: "Missed",           colour: "#dc2626" },
+  extra:  { text: "Extra box",        colour: "#7c3aed" },
+};
+const pct = v => `${Math.round(v * 100)}%`;
+const show = v => Array.isArray(v) ? v.join(", ") : (v === undefined || v === null || v === "" ? "(not set)" : String(v));
+
+// ── Read-only view after Validate: the correct boxes and the person's boxes, with box-by-box feedback ──
+// showMatch=false (scores later): only both sets of boxes, with no right/wrong colours, figures or feedback.
 export function BboxCompare({ imageUrl, userValue, goldenValue, dropdownValues, comparisonType, showMatch = true }) {
   const schema = parseSchema(dropdownValues);
   const labels = schema.classes.map(c => c.name);
-  const u = parseBoxes(userValue) || [], g = parseBoxes(goldenValue) || [];
   const [st, setSt] = useImageStatus(imageUrl);
   const { zoom, zoomTo, vp } = useZoom();
-  const [show, setShow] = useState("both");
+  const [view, setView] = useState("both");
+  const [filter, setFilter] = useState("mistakes");
+  const [selRow, setSelRow] = useState(null);
   const d = scoreBoxesDetail(userValue, goldenValue, comparisonType, schema);
-  const byU = new Map(d.pairs.map(p => [p.u, p.g]));
-  const colU = i => {
-    if (!showMatch) return colourOf(u[i].label, labels);
-    if (!byU.has(i)) return "#dc2626";                                   // matches no correct box
-    return norm(u[i].label) === norm(g[byU.get(i)].label) ? "#16a34a" : "#f59e0b";   // right class / wrong class
-  };
-  const btn = on => ({ padding: "2px 8px", borderRadius: 6, fontSize: 12, cursor: "pointer", border: "1px solid var(--border)", background: on ? "var(--text)" : "#fff", color: on ? "#fff" : "var(--text)" });
+  const { rows, threshold, u, g } = compareBoxes(userValue, goldenValue, comparisonType, schema);
+  const rowOfU = new Map(rows.filter(r => r.u !== null).map(r => [r.u, r]));
+  const rowOfG = new Map(rows.filter(r => r.g !== null).map(r => [r.g, r]));
+  const sel = selRow !== null ? rows[selRow] : null;
+  const counts = Object.fromEntries(Object.keys(KIND).map(k => [k, rows.filter(r => r.kind === k).length]));
+  const shown = rows.map((r, k) => [r, k]).filter(([r]) => filter === "all" || r.kind === filter || (filter === "mistakes" && r.kind !== "right"));
+
+  function pick(k) {   // select a row and bring its box into view (zoomed in a little if it is small)
+    setSelRow(k);
+    const r = rows[k]; const b = r.g !== null ? g[r.g] : u[r.u];
+    const el = vp.current; if (!el || !b) return;
+    const w = el.clientWidth, want = Math.min(16, Math.max(zoom, b.w * zoom * w < 40 ? 40 / (b.w * w) : zoom));
+    const z = Math.round(want * 100) / 100;
+    const cx = (b.x + b.w / 2), cy = (b.y + b.h / 2);
+    if (z !== zoom) zoomTo(z);
+    setTimeout(() => {
+      const inner = el.firstChild; if (!inner) return;
+      el.scrollLeft = cx * inner.clientWidth - el.clientWidth / 2;
+      el.scrollTop = cy * inner.clientHeight - el.clientHeight / 2;
+    }, 30);
+  }
+  const btn = on => ({ padding: "2px 8px", borderRadius: 6, fontSize: 12, cursor: "pointer", border: "1px solid var(--border)", background: on ? "#1a1d2e" : "#fff", color: on ? "#fff" : "#1a1d2e" });
+  const isSelU = i => sel && sel.u === i, isSelG = j => sel && sel.g === j;
+  const colU = i => !showMatch ? colourOf(u[i].label, labels) : KIND[rowOfU.get(i)?.kind || "extra"].colour;
+
   return (
     <div>
       {showMatch && (
         <div className="xs" style={{ marginBottom: 6, lineHeight: 1.6 }}>
           Found <b>{d.found}</b> of {d.golden} boxes · right class <b>{d.classRight}</b>
           {d.attrTotal > 0 && <> · attributes right <b>{d.attrRight}</b> of {d.attrTotal}</>}
-          {d.extra > 0 && <> · <span style={{ color: "#dc2626" }}>{d.extra} extra</span></>}
+          {d.extra > 0 && <> · <span style={{ color: KIND.extra.colour }}>{d.extra} extra</span></>}
+          <span className="m3"> · a box counts as found when it overlaps a correct box by at least {pct(threshold)} (IoU)</span>
         </div>
       )}
       <div style={{ marginBottom: 6 }}>
         <ZoomBar zoom={zoom} zoomTo={zoomTo} extra={<>
-          <button type="button" style={btn(show === "both")} onClick={() => setShow("both")}>Both</button>
-          <button type="button" style={btn(show === "mine")} onClick={() => setShow("mine")}>Mine</button>
-          <button type="button" style={btn(show === "correct")} onClick={() => setShow("correct")}>Correct</button>
+          <button type="button" style={btn(view === "both")} onClick={() => setView("both")}>Both</button>
+          <button type="button" style={btn(view === "mine")} onClick={() => setView("mine")}>Mine</button>
+          <button type="button" style={btn(view === "correct")} onClick={() => setView("correct")}>Correct</button>
         </>} />
       </div>
       {imageUrl && (
-        <div ref={vp} style={{ overflow: "auto", maxHeight: "60vh", border: "1px solid var(--border)", borderRadius: 6, background: "#111" }}>
+        <div ref={vp} style={{ overflow: "auto", maxHeight: "70vh", border: "1px solid var(--border)", borderRadius: 6, background: "#111" }}>
           <div style={{ position: "relative", width: `${zoom * 100}%`, lineHeight: 0 }}>
             {st === "failed" && <div className="xs" style={{ color: "var(--red)", lineHeight: 1.4, padding: 8 }}>Could not load this image.</div>}
-            <img src={imageUrl} alt="" onLoad={() => setSt("ready")} onError={() => setSt("failed")}
+            <img src={imageUrl} alt="" draggable={false} onLoad={() => setSt("ready")} onError={() => setSt("failed")}
               style={{ width: "100%", display: st === "ready" ? "block" : "none" }} />
             {st === "ready" && (
-              <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
-                {show !== "mine" && g.map((b, i) => <rect key={"g" + i} x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100} fill="none"
-                  stroke="#fff" strokeWidth={1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke" />)}
-                {show !== "correct" && u.map((b, i) => <rect key={"u" + i} x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100} fill={colU(i)} fillOpacity={0.12}
-                  stroke={colU(i)} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />)}
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}>
+                {view !== "mine" && g.map((b, j) => {
+                  const r = rowOfG.get(j), on = isSelG(j);
+                  const c = !showMatch ? "#fff" : r?.kind === "missed" ? KIND.missed.colour : "#fff";
+                  return <rect key={"g" + j} x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100} fill={on ? c : "transparent"} fillOpacity={on ? 0.2 : 0}
+                    stroke={c} strokeWidth={on ? 3 : 1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke"
+                    style={{ cursor: showMatch ? "pointer" : "default" }} onClick={() => showMatch && r && pick(rows.indexOf(r))} />;
+                })}
+                {view !== "correct" && u.map((b, i) => {
+                  const r = rowOfU.get(i), on = isSelU(i);
+                  return <rect key={"u" + i} x={b.x * 100} y={b.y * 100} width={b.w * 100} height={b.h * 100} fill={colU(i)} fillOpacity={on ? 0.3 : 0.1}
+                    stroke={on ? "#fff" : colU(i)} strokeWidth={on ? 3 : 1.5} vectorEffect="non-scaling-stroke"
+                    style={{ cursor: showMatch ? "pointer" : "default" }} onClick={() => showMatch && r && pick(rows.indexOf(r))} />;
+                })}
               </svg>
             )}
           </div>
         </div>
       )}
       <div className="xs m3" style={{ marginTop: 4, lineHeight: 1.5 }}>
-        Dashed white: correct boxes. Solid: your boxes{showMatch ? " — green: right class, amber: wrong class, red: matches no correct box." : "."}
+        Dashed: correct boxes{showMatch ? " (red dashed = missed)" : ""}. Solid: your boxes
+        {showMatch ? <> — {Object.entries(KIND).filter(([k]) => k !== "missed").map(([k, v]) => <span key={k} style={{ color: v.colour, fontWeight: 600, marginRight: 8 }}>■ {v.text}</span>)}. Click any box to see why.</> : "."}
       </div>
+
+      {showMatch && sel && (   // the selected box, explained
+        <div style={{ marginTop: 8, padding: "8px 10px", borderRadius: 8, border: `2px solid ${KIND[sel.kind].colour}` }}>
+          <div className="xs fw6" style={{ color: KIND[sel.kind].colour, marginBottom: 4 }}>{KIND[sel.kind].text}</div>
+          <div className="xs" style={{ lineHeight: 1.6 }}>
+            {sel.kind === "missed" && <>Correct box {sel.g + 1} (<b>{sel.gLabel}</b>) was not found. {sel.near >= 0 && sel.iou > 0
+              ? <>Your closest box is box {sel.near + 1} ({u[sel.near].label}), overlapping only {pct(sel.iou)}; at least {pct(threshold)} is needed.</>
+              : <>None of your boxes overlaps it.</>}</>}
+            {sel.kind === "extra" && <>Your box {sel.u + 1} (<b>{sel.uLabel}</b>) does not match any correct box. {sel.near >= 0 && sel.iou > 0
+              ? <>The closest correct box is box {sel.near + 1} ({g[sel.near].label}), overlapping {pct(sel.iou)}; at least {pct(threshold)} is needed{rowOfG.get(sel.near)?.u !== null && rowOfG.get(sel.near)?.u !== undefined ? <>, and that box is already matched by your box {rowOfG.get(sel.near).u + 1}</> : null}.</>
+              : <>There is no correct box there.</>}</>}
+            {(sel.kind === "right" || sel.kind === "attrs" || sel.kind === "class") && <>
+              Your box {sel.u + 1} matches correct box {sel.g + 1} · overlap (IoU) <b>{pct(sel.iou)}</b> ✓ ·
+              class: yours <b>{sel.uLabel}</b>, correct <b>{sel.gLabel}</b> {sel.kind === "class" ? "✗" : "✓"}
+              {sel.attrs.length > 0 && (
+                <table style={{ marginTop: 6, borderCollapse: "collapse", fontSize: 12 }}>
+                  <thead><tr><th style={{ textAlign: "left", paddingRight: 14 }}>Attribute</th><th style={{ textAlign: "left", paddingRight: 14 }}>Yours</th><th style={{ textAlign: "left", paddingRight: 14 }}>Correct</th><th /></tr></thead>
+                  <tbody>{sel.attrs.map(a => (
+                    <tr key={a.name} style={{ color: a.ok ? "inherit" : "#dc2626" }}>
+                      <td style={{ paddingRight: 14 }}>{a.name}</td><td style={{ paddingRight: 14 }}>{sel.kind === "class" ? "—" : show(a.mine)}</td>
+                      <td style={{ paddingRight: 14 }}>{show(a.correct)}</td><td>{a.ok ? "✓" : "✗"}</td>
+                    </tr>))}</tbody>
+                </table>
+              )}
+              {sel.kind === "class" && sel.attrs.length > 0 && <div className="m3" style={{ marginTop: 4 }}>Attributes count only when the class is right.</div>}
+            </>}
+          </div>
+        </div>
+      )}
+
+      {showMatch && rows.length > 0 && (   // every box in a list
+        <div style={{ marginTop: 8 }}>
+          <div className="fx ac wrap" style={{ gap: 6, marginBottom: 6 }}>
+            <button type="button" style={btn(filter === "mistakes")} onClick={() => setFilter("mistakes")}>Mistakes ({rows.length - counts.right})</button>
+            {Object.entries(KIND).map(([k, v]) => counts[k] > 0 && (
+              <button key={k} type="button" style={btn(filter === k)} onClick={() => setFilter(k)}>{v.text} ({counts[k]})</button>
+            ))}
+            <button type="button" style={btn(filter === "all")} onClick={() => setFilter("all")}>All ({rows.length})</button>
+          </div>
+          <div style={{ maxHeight: 260, overflowY: "auto", border: "1px solid var(--border)", borderRadius: 6 }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+              <thead style={{ position: "sticky", top: 0, background: "#f0f2f8" }}>
+                <tr>{["Result", "Your box", "Correct box", "Overlap (IoU)", "Attributes"].map(h => <th key={h} style={{ textAlign: "left", padding: "4px 8px" }}>{h}</th>)}</tr>
+              </thead>
+              <tbody>
+                {shown.length === 0 && <tr><td colSpan={5} style={{ padding: 8 }} className="m3">Nothing here.</td></tr>}
+                {shown.map(([r, k]) => {
+                  const wrongA = (r.attrs || []).filter(a => !a.ok);
+                  return (
+                    <tr key={k} onClick={() => pick(k)} style={{ cursor: "pointer", background: k === selRow ? "#e4e7f2" : "transparent", borderTop: "1px solid var(--border)" }}>
+                      <td style={{ padding: "3px 8px", color: KIND[r.kind].colour, fontWeight: 600, whiteSpace: "nowrap" }}>{KIND[r.kind].text}</td>
+                      <td style={{ padding: "3px 8px" }}>{r.u !== null ? `${r.u + 1} · ${r.uLabel}` : "—"}</td>
+                      <td style={{ padding: "3px 8px" }}>{r.g !== null ? `${r.g + 1} · ${r.gLabel}` : "—"}</td>
+                      <td style={{ padding: "3px 8px" }}>{r.iou > 0 ? pct(r.iou) : "—"}{(r.kind === "missed" || r.kind === "extra") && r.iou > 0 ? " (too low)" : ""}</td>
+                      <td style={{ padding: "3px 8px" }}>{r.attrs?.length ? (r.kind === "class" ? "not counted" : wrongA.length ? wrongA.map(a => a.name).join(", ") + " wrong" : "all right") : "—"}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
