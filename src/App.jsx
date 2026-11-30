@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
+import { isBboxField, isIouType, scoreBoxes, parseSchema, BboxField, BboxCompare } from "./bbox.jsx";
 
 const SUPABASE_URL = "https://hyoiwwmhrhkhjhrueuon.supabase.co";
 const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh5b2l3d21ocmhraGpocnVldW9uIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkwMzgzNDksImV4cCI6MjA5NDYxNDM0OX0.DUvfR7q0qPpIe5gkDFVQf40JUhrNPEg98GVmb3HoMpg";
@@ -163,7 +164,8 @@ function exSyn(s) {
   }
   return r;
 }
-function scoreF(uv, gv, ct, st=0.7) {
+function scoreF(uv, gv, ct, st=0.7, fd=null) {
+  if (isIouType(ct)) return scoreBoxes(uv, gv, ct, parseSchema(fd?.dropdown_values));   // bounding boxes: see src/bbox.jsx (fd = the field, for its classes and attributes)
   if (!uv&&!gv) return 1;
   if (!uv||!gv) return 0;
   const u=String(uv).trim(), g=String(gv).trim();
@@ -2464,7 +2466,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
       if (!golden) continue; // skip fields with no golden value — not scoreable
       const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
       const ct = fd?.comparison_type||"as_is";
-      const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7);
+      const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
       rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true});
     }
 
@@ -2558,7 +2560,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
         if (!golden) continue; // skip fields with no golden value
         const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
         const ct = fd?.comparison_type||"as_is";
-        const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7);
+        const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
         rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:false});
       }
       // Saves the final answers and marks the task submitted. (A Supabase query only runs when it is awaited or .then() is
@@ -2701,7 +2703,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
         if (!golden) continue; // skip fields with no golden value — not scoreable
         const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
         const ct = fd?.comparison_type||"as_is";
-        const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7);
+        const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
         allRows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true});
       }
     }
@@ -2722,7 +2724,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
       if (!golden) continue; // skip fields with no golden value — not scoreable
       const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
       const ct = fd?.comparison_type||"as_is";
-      const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7);
+      const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
       rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true});
     }
     return rows;
@@ -2962,6 +2964,12 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
   // inline_context: context fields that interleave with curate fields by display_order
   const inlineCtx=af.filter(f=>f.field_role==="inline_context");
   const inlineMixed=[...cure,...annotate,...inlineCtx].sort((a,b)=>(a.display_order||0)-(b.display_order||0));
+  // bounding boxes are drawn on the item's first image; that image is then shown in the answer box instead of the context card
+  const hasBbox=[...cure,...annotate].some(isBboxField);
+  const bboxImgField=hasBbox?imgs.find(f=>urlOf(f)):null;
+  const bboxImgUrl=bboxImgField?urlOf(bboxImgField):null;
+  const ctxImgs=bboxImgField?imgs.filter(f=>f!==bboxImgField):imgs;
+  const imgLoaded=()=>setImgDone(d=>d.id===cur.id?{id:cur.id,n:d.n+1}:{id:cur.id,n:1});
 
   function tSt(item) {
     const t=tasks[item.id]; if(!t)return"ns"; if(t.status==="submitted")return"sb";
@@ -3068,13 +3076,13 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
               })}
             </div>
           )}
-          {imgs.length>0&&(
+          {ctxImgs.length>0&&(
             <div className="fx g3 wrap" style={{marginBottom:12}}>
-              {imgs.slice(0,6).map(f=>{
+              {ctxImgs.slice(0,6).map(f=>{
                 const url=di?.json_value?.[f.field_name];
                 const fullUrl = url ? url.replace(/[?&](odnHeight|odnWidth|odnBg)=[^&]*/g,"").replace(/[?&]$/,"") : null;
                 return url?<TaskImage key={`${cur.id}|${f.field_name}|${url}`} url={url} fullUrl={fullUrl}
-                  onDone={()=>setImgDone(d=>d.id===cur.id?{id:cur.id,n:d.n+1}:{id:cur.id,n:1})}/>:null;
+                  onDone={imgLoaded}/>:null;
               })}
             </div>
           )}
@@ -3097,6 +3105,20 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
               const uv=ta[f.field_name]||"";
               const gv=String(di?.json_value?.[f.field_name]??"");
               if (!gv) return null; // skip fields with no golden value — not scoreable
+              if (isBboxField(f)) {   // bounding boxes: show both sets of boxes on the image
+                const sc3=scoreF(uv,gv,f.comparison_type,0.7,f);
+                return (
+                  <div key={f.field_name} className={contest.deferred_scoring?"":sc3===1?"fsc":sc3>0?"fsp":"fsw"}
+                    style={contest.deferred_scoring?{padding:"10px 12px",border:"1px solid var(--border)",borderRadius:8,marginBottom:10}:{}}>
+                    <div className="fx ac jb" style={{marginBottom:6}}>
+                      <span className="xs fw6">{f.field_name}</span>
+                      {!contest.deferred_scoring&&<span className="xs mono fw6">{Math.round(sc3*100)}%</span>}
+                    </div>
+                    <BboxCompare imageUrl={bboxImgUrl} userValue={uv} goldenValue={gv} comparisonType={f.comparison_type}
+                      dropdownValues={f.dropdown_values} showMatch={!contest.deferred_scoring}/>
+                  </div>
+                );
+              }
               if (contest.deferred_scoring) return (   // scores come later: show both answers side by side, with no score and no right/wrong colouring
                 <div key={f.field_name} style={{padding:"10px 12px",border:"1px solid var(--border)",borderRadius:8,marginBottom:10}}>
                   <div className="xs fw6" style={{marginBottom:6}}>{f.field_name}</div>
@@ -3160,6 +3182,16 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
                     <div className="xs m3" style={{marginBottom:2}}>{f.field_name}</div>
                     <div className="sm fw5" style={{wordBreak:"break-word",overflowWrap:"anywhere",whiteSpace:"pre-wrap",maxWidth:"100%"}}>{String(di?.json_value?.[f.field_name]||"—")}</div>
                   </div>
+                ):isBboxField(f)?(
+                <BboxField
+                  key={`${cur.id}-${f.field_name}`}
+                  fieldDef={f}
+                  imageUrl={bboxImgUrl}
+                  initialValue={ta[f.field_name]||""}
+                  disabled={(isSub&&contest.mode==="practice")||contestClosed}
+                  onSave={(fieldName, val)=>saveAns(cur, fieldName, val)}
+                  onImageDone={imgLoaded}
+                />
                 ):(
                 <CurateField
                   key={`${cur.id}-${f.field_name}`}
