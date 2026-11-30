@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
-import { isBboxField, isIouType, scoreBoxes, boxCounts, parseSchema, BboxField, BboxCompare } from "./bbox.jsx";
+import { isBboxField, isIouType, scoreBoxes, boxCounts, weightedScore, parseSchema, BboxField, BboxCompare } from "./bbox.jsx";
 // For a bounding-box answer: its counts (boxes, classes, attributes), saved with the answer so the results view can add them up
 // across all images. Other answers: nothing extra.
 const boxExtras=(val,golden,ct,fd)=>isIouType(ct)?boxCounts(val,golden,ct,parseSchema(fd?.dropdown_values)):{};
@@ -2872,6 +2872,34 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
   );
 
   // Show closing screen — auto-submitted, show scores
+  // Bounding-box contests: the person's box counts over all the images they answered (the same counts the results view adds up),
+  // shown on the result screens instead of "correct answer boxes", which for whole images would almost always be 0.
+  const boxSummary=(()=>{
+    let k=null, sc=null, images=0;
+    items.forEach(item=>{
+      const t=tasks[item.id]; const ans=(t&&answers[t.id])||answers[item.id]||{};
+      (fields[item.domain_items?.domain_id]||[]).filter(f=>f.field_role==="curate"&&isBboxField(f)&&isIouType(f.comparison_type)).forEach(f=>{
+        const v=ans[f.field_name], g=String(item.domain_items?.json_value?.[f.field_name]??"");
+        if ((!v&&v!==0)||!g) return;
+        const schema=parseSchema(f.dropdown_values); const c=boxCounts(v,g,f.comparison_type,schema).box_counts;
+        k=k||{g:0,f:0,e:0,c:0,a:0,t:0}; for (const x in k) k[x]+=c[x]; sc=sc||schema.scoring; images++;
+      });
+    });
+    return k?{...k,images,sc,parts:weightedScore(k,sc)}:null;
+  })();
+  const pc=v=>v===null||v===undefined?"—":`${Math.round(v*1000)/10}%`;
+  const scoreTiles=score=>boxSummary
+    ?[{v:boxSummary.images,l:"Images done"},{v:`${boxSummary.f}/${boxSummary.g}`,l:"Boxes found"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}]
+    :[{v:score.tasks_submitted,l:"Tasks done"},{v:`${score.correct_attributes}/${score.total_attributes}`,l:"Correct attrs"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}];
+  const boxBreakdown=()=>boxSummary&&(
+    <div className="xs" style={{margin:"-14px 0 20px",lineHeight:1.7,textAlign:"center"}}>
+      <div><b>Boxes</b> {pc(boxSummary.parts.boxes)} <span className="m3">({boxSummary.f} of {boxSummary.g} found{boxSummary.e>0?`, ${boxSummary.e} extra`:""})</span>
+        {" · "}<b>Classes</b> {pc(boxSummary.parts.classes)} <span className="m3">({boxSummary.c} of {boxSummary.g} right)</span>
+        {boxSummary.t>0&&<>{" · "}<b>Attributes</b> {pc(boxSummary.parts.attributes)} <span className="m3">({boxSummary.a} of {boxSummary.t} right)</span></>}</div>
+      <div className="m3">Accuracy = {boxSummary.sc.wb}% Boxes + {boxSummary.sc.wc}% Classes + {boxSummary.sc.wa}% Attributes; each extra box costs {boxSummary.sc.p} of a box.</div>
+    </div>
+  );
+
   if (contestClosed && !submitted) return (
     <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100vh",background:"var(--bg)"}}>
       <div className="card" style={{maxWidth:500,textAlign:"center",padding:44,boxShadow:"var(--shadow2)"}}>
@@ -2880,10 +2908,11 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
         <div className="sm m2" style={{marginBottom:24}}>{contest.mode==="practice"?"Tasks you validated before it ended count as complete.":"Your answers have been automatically saved and submitted."}{contest.deferred_scoring&&" Your scores will be updated within a day."}</div>
         {score&&contest.mode==="assessment"&&!contest.deferred_scoring&&(<>
           <div className="g3c" style={{marginBottom:24}}>
-            {[{v:score.tasks_submitted,l:"Tasks done"},{v:`${score.correct_attributes}/${score.total_attributes}`,l:"Correct"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}].map(x=>(
+            {scoreTiles(score).map(x=>(
               <div className="sc" key={x.l}><div className="sv">{x.v}</div><div className="sl">{x.l}</div></div>
             ))}
           </div>
+          {boxBreakdown()}
           <div className={`badge cert-${score.cert_level?.toLowerCase()}`} style={{fontSize:20,padding:"10px 24px",borderRadius:10,display:"inline-flex",marginBottom:8}}>
             {score.cert_level}
           </div>
@@ -2905,10 +2934,11 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
         {score&&!contest.deferred_scoring ? (
           <>
             <div className="g3c" style={{marginBottom:28}}>
-              {[{v:score.tasks_submitted,l:"Tasks done"},{v:`${score.correct_attributes}/${score.total_attributes}`,l:"Correct attrs"},{v:`${score.accuracy_pct}%`,l:"Accuracy"}].map(x=>(
+              {scoreTiles(score).map(x=>(
                 <div className="sc" key={x.l}><div className="sv">{x.v}</div><div className="sl">{x.l}</div></div>
               ))}
             </div>
+            {boxBreakdown()}
             <div className={`badge cert-${score.cert_level?.toLowerCase()}`} style={{fontSize:22,padding:"12px 28px",borderRadius:12,display:"inline-flex"}}>
               {score.cert_level}
             </div>
