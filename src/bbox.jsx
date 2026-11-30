@@ -9,14 +9,17 @@
 //   Car; Truck; Bus                                   → classes only, no attributes
 //   {"classes":[{"name":"Car","attributes":[{"name":"occlusion","values":["yes","no","unknown"]}]}]}
 //                                                     → classes with attributes (made by the Taskmonk converter)
-// Only the attributes listed there are asked for and scored.
+// Only the attributes listed there are asked for and scored. The JSON form may also hold the scoring settings:
+//   "scoring":{"weights":{"boxes":40,"classes":30,"attributes":30},"extra_penalty":0.25}      (these are the defaults)
 //
-// Scoring, for each correct (golden) box:
-//   1 point if a drawn box covers it (overlap at least the threshold),
-//   1 point if that box also has the right class,
-//   1 point for each of the class's attributes set to the right value (on a found box with the right class).
-// Every drawn box that matches no golden box is one more point possible (a mistake).
-// The answer's score is points ÷ points possible, from 0 to 1.
+// Scoring. A drawn box "finds" a correct box when they overlap at least the threshold (IoU). Then, counting over the CORRECT boxes:
+//   Boxes      = (boxes found − extra_penalty × extra boxes) ÷ correct boxes        (never below 0)
+//   Classes    = boxes found with the right class ÷ correct boxes
+//   Attributes = right attribute values ÷ all attributes of all correct boxes   (only on boxes found with the right class)
+//   Score      = weighted average of the three (weights as above; without attributes, Boxes and Classes share the weight)
+// A missed box therefore counts against all three parts; an extra box only against Boxes.
+// For one image this gives the image score (saved in responses.score). For a whole contest the counts of all images are added up
+// first and the same formula is applied once (the results view does this from responses.box_counts), so images with more boxes count more.
 import { useState, useEffect, useRef, useLayoutEffect } from "react";
 
 export const isBboxField = f => String(f?.input_type || "").trim().toLowerCase() === "bbox";
@@ -45,10 +48,16 @@ export function parseSchema(dropdownValues) {
         attributes: (c.attributes || []).map(a => ({ name: String(a.name || "").trim(), values: (a.values || []).map(v => String(v).trim()).filter(Boolean) }))
           .filter(a => a.name),
       })).filter(c => c.name);
-      return { classes };
+      return { classes, scoring: readScoring(j.scoring) };
     } catch { return { classes: [], error: "The class list in Dropdown Values is not valid JSON." }; }
   }
-  return { classes: s.split(";").map(x => x.trim()).filter(Boolean).map(name => ({ name, attributes: [] })) };
+  return { classes: s.split(";").map(x => x.trim()).filter(Boolean).map(name => ({ name, attributes: [] })), scoring: readScoring() };
+}
+export const DEFAULT_SCORING = { wb: 40, wc: 30, wa: 30, p: 0.25 };
+function readScoring(sc) {
+  const w = sc?.weights || {};
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : d; };
+  return { wb: num(w.boxes, 40), wc: num(w.classes, 30), wa: num(w.attributes, 30), p: num(sc?.extra_penalty, 0.25) };
 }
 const classOf = (schema, label) => schema.classes.find(c => norm(c.name) === norm(label));
 
@@ -106,7 +115,7 @@ export function matchBoxes(user, gold, t) {
   return pairs;
 }
 
-// The full breakdown: points, points possible, and counts per class and per attribute.
+// The full breakdown: counts of boxes found, extra, right classes and right attributes, also per class and per attribute.
 export function scoreBoxesDetail(uv, gv, ct, schema = { classes: [] }) {
   const g = parseBoxes(gv), u0 = parseBoxes(uv);
   const empty = { points: 0, possible: 0, found: 0, classRight: 0, golden: 0, drawn: 0, extra: 0, attrRight: 0, attrTotal: 0, perClass: {}, perAttr: {}, pairs: [] };
@@ -153,12 +162,31 @@ function attrsOf(schema, gb) {   // the attributes that count for a golden box: 
 }
 function bump(m, k, ok) { const e = m[k] || (m[k] = { right: 0, total: 0 }); e.total++; e.right += ok; }
 
-// Score from 0 to 1 (what is saved in responses.score). A blank answer is 0; "[]" on an image with nothing to mark is 1.
+// The three parts and the weighted score from counts: g correct boxes, f found, e extra, c right class, a right attributes, t attributes.
+// The same formula is used for one image and, with the counts added up, for a whole contest (see the results view).
+export function weightedScore({ g, f, e, c, a, t }, sc = DEFAULT_SCORING) {
+  if (g === 0) return { boxes: e === 0 ? 1 : 0, classes: null, attributes: null, score: e === 0 ? 1 : 0 };   // nothing to mark
+  const boxes = Math.max(0, f - sc.p * e) / g, classes = c / g, attributes = t > 0 ? a / t : null;
+  const W = sc.wb + sc.wc + (attributes === null ? 0 : sc.wa);
+  const score = W > 0 ? (sc.wb * boxes + sc.wc * classes + (attributes === null ? 0 : sc.wa * attributes)) / W : 0;
+  return { boxes, classes, attributes, score };
+}
+const countsOf = d => ({ g: d.golden, f: d.found, e: d.extra, c: d.classRight, a: d.attrRight, t: d.attrTotal });
+
+// Score from 0 to 1 for one image (what is saved in responses.score). A blank answer is 0; "nothing to mark" on an empty image is 1.
 export function scoreBoxes(uv, gv, ct, schema) {
   const d = scoreBoxesDetail(uv, gv, ct, schema);
   if (d.invalidGolden || d.blank) return 0;
-  if (d.possible === 0) return 1;   // nothing to mark, and nothing drawn
-  return d.points / d.possible;
+  return weightedScore(countsOf(d), schema?.scoring || DEFAULT_SCORING).score;
+}
+
+// The counts saved with each box answer (responses.box_counts), so the results view can add them up across all images:
+// g correct boxes, f found, e extra, c right class, a right attributes, t attributes; and the scoring settings used.
+export function boxCounts(uv, gv, ct, schema) {
+  const d = scoreBoxesDetail(uv, gv, ct, schema);
+  const sc = schema?.scoring || DEFAULT_SCORING;
+  const k = d.invalidGolden ? { g: 0, f: 0, e: 0, c: 0, a: 0, t: 0 } : d.blank ? { ...countsOf(d), f: 0, e: 0, c: 0, a: 0 } : countsOf(d);
+  return { box_counts: { ...k, wb: sc.wb, wc: sc.wc, wa: sc.wa, p: sc.p } };
 }
 
 // ── colours ──
@@ -566,10 +594,15 @@ export function BboxCompare({ imageUrl, userValue, goldenValue, dropdownValues, 
     <div>
       {showMatch && (
         <div className="xs" style={{ marginBottom: 6, lineHeight: 1.6 }}>
-          Found <b>{d.found}</b> of {d.golden} boxes · right class <b>{d.classRight}</b>
-          {d.attrTotal > 0 && <> · attributes right <b>{d.attrRight}</b> of {d.attrTotal}</>}
-          {d.extra > 0 && <> · <span style={{ color: KIND.extra.colour }}>{d.extra} extra</span></>}
-          <span className="m3"> · a box counts as found when it overlaps a correct box by at least {pct(threshold)} (IoU)</span>
+          {(() => { const ws = weightedScore(countsOf(d), schema.scoring || DEFAULT_SCORING); const sc = schema.scoring || DEFAULT_SCORING; return (<>
+            <div><b>Image score {pct(ws.score)}</b>
+              <span className="m3"> · Boxes {pct(ws.boxes)} ({sc.wb}%) · Classes {ws.classes === null ? "—" : pct(ws.classes)} ({sc.wc}%){ws.attributes !== null && <> · Attributes {pct(ws.attributes)} ({sc.wa}%)</>}</span></div>
+            <div>Found <b>{d.found}</b> of {d.golden} boxes
+              {d.extra > 0 && <> · <span style={{ color: KIND.extra.colour }}>{d.extra} extra</span> (each costs {sc.p} of a box)</>}
+              {" "}· right class <b>{d.classRight}</b> of {d.golden}
+              {d.attrTotal > 0 && <> · attributes right <b>{d.attrRight}</b> of {d.attrTotal}</>}
+              <span className="m3"> · a box is found when it overlaps a correct box by at least {pct(threshold)} (IoU)</span></div>
+          </>); })()}
         </div>
       )}
       <div style={{ marginBottom: 6 }}>

@@ -8,6 +8,7 @@ Usage (Python 3 with openpyxl):
   CLASSES.xlsx  the class sheet: classes | attributes | attribute_values | ... (one row per class and attribute).
                 Only the classes and attributes listed here are asked for and scored.
   OUT_NAME      writes golden_<OUT_NAME>.xlsx and config_<OUT_NAME>.xlsx, and prints a report.
+  --weights 40,30,30 and --extra-penalty 0.25 set the scoring (boxes, classes, attributes; cost of one extra box).
 """
 import json, sys, argparse, collections, os
 import openpyxl
@@ -76,6 +77,8 @@ def main():
     ap.add_argument("export"); ap.add_argument("links"); ap.add_argument("classes"); ap.add_argument("name")
     ap.add_argument("--iou", default="0.5"); ap.add_argument("--column", default="Annotations")
     ap.add_argument("--field", default="Objects"); ap.add_argument("--category", default="Image annotation")
+    ap.add_argument("--weights", default="40,30,30", help="boxes,classes,attributes weights (default 40,30,30)")
+    ap.add_argument("--extra-penalty", type=float, default=0.25, help="what one extra box costs, as a share of one box (default 0.25)")
     a = ap.parse_args()
 
     recs = json.load(open(a.export, encoding="utf-8"))
@@ -146,7 +149,9 @@ def main():
     gout = f"golden_{a.name}.xlsx"; gwb.save(gout)
 
     # config file: the image, and one bbox answer box whose Dropdown Values hold the classes and attributes
-    schema = json.dumps({"classes": classes}, separators=(",", ":"))
+    wb, wc, wa = [float(x) for x in a.weights.split(",")]
+    scoring = {"weights": {"boxes": wb, "classes": wc, "attributes": wa}, "extra_penalty": a.extra_penalty}
+    schema = json.dumps({"classes": classes, "scoring": scoring}, separators=(",", ":"))
     cwb = openpyxl.Workbook(); c = cwb.active; c.title = "Config"
     c.append(["Field Name", "Field Role", "Input Type", "Comparison Type", "Dropdown Values", "Display Order"])
     c.append(["Image", "image", "as_is", "as_is", None, 1])
@@ -155,6 +160,7 @@ def main():
 
     print(f"Wrote {gout} ({len(rows)} images, {sum(r[4] for r in rows)} boxes) and {cout}")
     print("Boxes per image:", {r[0]: r[4] for r in rows})
+    print("Scoring:", scoring)
     print("Classes (hotkey order):", [x["name"] for x in classes])
     for x in classes:
         print(f"  {x['name']}: " + ", ".join(f"{t['name']} {t['values']}" for t in x["attributes"]))

@@ -1,7 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
-import { isBboxField, isIouType, scoreBoxes, parseSchema, BboxField, BboxCompare } from "./bbox.jsx";
+import { isBboxField, isIouType, scoreBoxes, boxCounts, parseSchema, BboxField, BboxCompare } from "./bbox.jsx";
+// For a bounding-box answer: its counts (boxes, classes, attributes), saved with the answer so the results view can add them up
+// across all images. Other answers: nothing extra.
+const boxExtras=(val,golden,ct,fd)=>isIouType(ct)?boxCounts(val,golden,ct,parseSchema(fd?.dropdown_values)):{};
 
 const SUPABASE_URL = "https://hyoiwwmhrhkhjhrueuon.supabase.co";
 const SUPABASE_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh5b2l3d21ocmhraGpocnVldW9uIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkwMzgzNDksImV4cCI6MjA5NDYxNDM0OX0.DUvfR7q0qPpIe5gkDFVQf40JUhrNPEg98GVmb3HoMpg";
@@ -2467,7 +2470,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
       const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
       const ct = fd?.comparison_type||"as_is";
       const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
-      rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true});
+      rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true, ...boxExtras(val,golden,ct,fd)});
     }
 
     if (rows.length === 0) return true;
@@ -2561,7 +2564,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
         const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
         const ct = fd?.comparison_type||"as_is";
         const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
-        rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:false});
+        rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:false, ...boxExtras(val,golden,ct,fd)});
       }
       // Saves the final answers and marks the task submitted. (A Supabase query only runs when it is awaited or .then() is
       // called, so the old "fire and don't wait" lines never sent anything.) Returns an error message, or null when saved.
@@ -2704,7 +2707,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
         const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
         const ct = fd?.comparison_type||"as_is";
         const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
-        allRows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true});
+        allRows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true, ...boxExtras(val,golden,ct,fd)});
       }
     }
     return allRows;
@@ -2725,7 +2728,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
       const fd = (fields[did]||[]).find(f=>f.field_name===fieldName);
       const ct = fd?.comparison_type||"as_is";
       const sc = scoreF(val, golden, ct, contest.semantic_correct_threshold||0.7, fd);
-      rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true});
+      rows.push({task_id:task.id, field_name:fieldName, user_value:String(val), golden_value:golden, score:sc, comparison_type:ct, is_draft:true, ...boxExtras(val,golden,ct,fd)});
     }
     return rows;
   }
