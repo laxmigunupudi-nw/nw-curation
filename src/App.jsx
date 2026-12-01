@@ -2161,6 +2161,7 @@ function UserProfile({ user, showToast }) {
 // Every paragraph box is the same size: a fixed height of this many rows. A longer answer scrolls inside the box
 // (scrollbar on the right) instead of making the box taller.
 const PARAGRAPH_ROWS=10;
+const MAX_TASK_IMAGES=16;   // images shown per task (was 6); the next task's images are fetched only after these have loaded
 // One task image. Shows a "Loading image…" box until it has arrived (large files can take a while), a message if it fails,
 // and tells the parent when it is done so the next question's image is only fetched afterwards.
 function TaskImage({ url, fullUrl, onDone }) {
@@ -2308,7 +2309,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
     if (typeof Image==="undefined") return;
     const here=items[idx]; if (!here) return;
     const isImg=(it,f)=>f.field_role==="image"&&it.domain_items?.json_value?.[f.field_name]&&!isVideoUrl(it.domain_items.json_value[f.field_name]);
-    const need=(fields[here.domain_items?.domain_id]||[]).filter(f=>isImg(here,f)).length;
+    const need=Math.min(MAX_TASK_IMAGES,(fields[here.domain_items?.domain_id]||[]).filter(f=>isImg(here,f)).length);
     if (need>0&&!(imgDone.id===here.id&&imgDone.n>=need)) return;      // wait: the image you are looking at gets all the bandwidth first
     [idx+1,idx-1].forEach(j=>{
       const it=items[j]; if (!it) return;
@@ -2993,7 +2994,8 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
   const ctx=af.filter(f=>f.field_role==="context"); // always show all context fields
   const urlOf=f=>di?.json_value?.[f.field_name];
   const vids=[...af.filter(f=>f.field_role==="video"),...af.filter(f=>f.field_role==="image"&&isVideoUrl(urlOf(f)))];   // role "video", or an image field whose link is a video file
-  const imgs=af.filter(f=>f.field_role==="image"&&!isVideoUrl(urlOf(f)));
+  // only image fields that hold a link for this item (an empty field used to take one of the slots and hide a real image)
+  const imgs=af.filter(f=>f.field_role==="image"&&String(urlOf(f)??"").trim()!==""&&!isVideoUrl(urlOf(f)));
   const cure=af.filter(f=>f.field_role==="curate"&&(aa.length===0||aa.includes(f.field_name))&&String(di?.json_value?.[f.field_name]??"").trim()!=="");
   // annotate: renders like curate but never scored
   const annotate=af.filter(f=>f.field_role==="annotate");
@@ -3114,7 +3116,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
           )}
           {ctxImgs.length>0&&(
             <div className="fx g3 wrap" style={{marginBottom:12}}>
-              {ctxImgs.slice(0,6).map(f=>{
+              {ctxImgs.slice(0,MAX_TASK_IMAGES).map(f=>{
                 const url=di?.json_value?.[f.field_name];
                 const fullUrl = url ? url.replace(/[?&](odnHeight|odnWidth|odnBg)=[^&]*/g,"").replace(/[?&]$/,"") : null;
                 return url?<TaskImage key={`${cur.id}|${f.field_name}|${url}`} url={url} fullUrl={fullUrl}
