@@ -2030,10 +2030,9 @@ function UserContests({ user, onOpen }) {
     const {data:cu}=await sb.from("contest_users").select("contest_id").eq("user_id",user.id);
     if (!cu||!cu.length) { setLoad(false); return; }
     const ids=cu.map(r=>r.contest_id);
-    const [{data:all},{data:tasks},{data:scores}]=await Promise.all([
+    const [{data:all},{data:tasks}]=await Promise.all([
       sb.from("contests").select("*, contest_domains(domain_id,task_count,domains(name))").in("id",ids).order("created_at",{ascending:false}),
       sb.from("tasks").select("contest_id,status").eq("user_id",user.id).limit(5000),
-      sb.from("v_user_contest_accuracy").select("*").eq("user_id",user.id),
     ]);
     const tm={};
     (tasks||[]).forEach(t=>{
@@ -2041,10 +2040,17 @@ function UserContests({ user, onOpen }) {
       tm[t.contest_id].total++;
       if(t.status==="submitted")tm[t.contest_id].submitted++;
     });
-    const sm={};(scores||[]).forEach(s=>{sm[s.contest_id]=s;});
+    // Show the list straight away. Scores are only shown for closed assessments without "scores later", and the results view
+    // is the slow part of this screen, so it is asked for afterwards, and only when one of those contests exists.
+    const closed=(all||[]).filter(c=>c.status==="closed");
     setLive((all||[]).filter(c=>c.status!=="closed").map(c=>({...c,progress:tm[c.id]||null})));
-    setPast((all||[]).filter(c=>c.status==="closed").map(c=>({...c,progress:tm[c.id]||null,score:sm[c.id]||null})));
+    setPast(prev=>closed.map(c=>({...c,progress:tm[c.id]||null,score:(prev.find(p=>p.id===c.id)||{}).score||null})));
     setLoad(false);
+    const scored=closed.filter(c=>c.mode==="assessment"&&!c.deferred_scoring).map(c=>c.id);
+    if (scored.length===0) return;
+    const {data:scores}=await sb.from("v_user_contest_accuracy").select("*").eq("user_id",user.id).in("contest_id",scored);
+    const sm={};(scores||[]).forEach(s=>{sm[s.contest_id]=s;});
+    setPast(prev=>prev.map(c=>sm[c.id]?{...c,score:sm[c.id]}:c));
   }
 
   if (load) return <div style={{textAlign:"center",padding:60}}><span className="sp" style={{width:28,height:28}}/></div>;
