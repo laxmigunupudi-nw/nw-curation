@@ -1705,6 +1705,7 @@ function AdminProgress() {
   const [contests,setContests]=useState([]); const [sel,setSel]=useState("");
   const [progress,setProgress]=useState([]); const [fa,setFa]=useState([]);
   const [load,setLoad]=useState(false); const [tab,setTab]=useState("users");
+  const [scoreMsg,setScoreMsg]=useState(""); const selRef=useRef("");
 
   useEffect(()=>{
     sb.from("contests").select("*").order("created_at",{ascending:false}).then(({data})=>setContests(data||[]));
@@ -1717,7 +1718,7 @@ function AdminProgress() {
   },[sel]);
 
   async function loadP() {
-    if (!sel) return; setLoad(true);
+    if (!sel) return; setLoad(true); setScoreMsg(""); selRef.current=sel;
     const con=contests.find(c=>c.id===sel);
     try {
       // Fetch users separately — views don't support join syntax
@@ -1744,17 +1745,8 @@ function AdminProgress() {
           if (batch.length < pageSize) break;
           page++;
         }
-        const [{data:p,error:pe},{data:f,error:fe},{data:assigned}] = await Promise.all([
-          sb.from("v_user_contest_accuracy").select("*").eq("contest_id",sel),
-          sb.from("v_field_accuracy").select("*").eq("contest_id",sel).order("field_accuracy_pct"),
-          sb.from("contest_users").select("user_id").eq("contest_id",sel),
-        ]);
-        if(pe) console.error("Progress error:",pe.message);
-        if(fe) console.error("Field accuracy error:",fe.message);
-
-        // Build score map from view
-        const scoreMap = {};
-        (p||[]).forEach(row=>{ scoreMap[row.user_id]=row; });
+        // Who is in the contest; the scores come afterwards so the list never waits on the slower results view
+        const {data:assigned} = await sb.from("contest_users").select("user_id").eq("contest_id",sel);
 
         // Build task status map — count submitted tasks per user
         const taskMap = {};
@@ -1763,40 +1755,54 @@ function AdminProgress() {
           taskMap[t.user_id][t.status]=(taskMap[t.user_id][t.status]||0)+1;
         });
 
+        const build = (scoreMap)=>{
+          const enriched = (assigned||[]).map(row=>{
+            const uid = row.user_id;
+            const score = scoreMap[uid]||null;
+            const tstat = taskMap[uid]||{submitted:0,in_progress:0,not_started:0};
+            const tasksDone = tstat.submitted + tstat.in_progress;
+            // Anyone with a submitted task has submitted (some tasks may be left untouched, e.g. 8 of 10); the score row from the
+            // results view is not needed for the status, so a slow or failed results lookup no longer shows them as "Not started".
+            const status = score||tstat.submitted>0&&tstat.in_progress===0 ? 'submitted'
+                         : tstat.in_progress>0 ? 'in_progress' : 'not_started';
+            return {
+              user_id: uid,
+              users: userMap[uid]||null,
+              tasks_submitted: score?.tasks_submitted||tstat.submitted||0,
+              tasks_done: tasksDone,
+              total_attributes: score?.total_attributes||0,
+              correct_attributes: score?.correct_attributes||0,
+              accuracy_pct: score?.accuracy_pct||null,
+              cert_level: score?.cert_level||null,
+              user_status: status,
+            };
+          });
+          // Sort: submitted first (by accuracy desc), then in_progress, then not_started
+          enriched.sort((a,b)=>{
+            const order = {submitted:0, in_progress:1, not_started:2};
+            if(order[a.user_status]!==order[b.user_status]) return order[a.user_status]-order[b.user_status];
+            return (b.accuracy_pct||0)-(a.accuracy_pct||0);
+          });
+          return enriched;
+        };
 
-        // Build full list from all assigned users
-        const enriched = (assigned||[]).map(row=>{
-          const uid = row.user_id;
-          const score = scoreMap[uid]||null;
-          const tstat = taskMap[uid]||{submitted:0,in_progress:0,not_started:0};
-          const tasksDone = tstat.submitted + tstat.in_progress;
-          // If user has a score they must have submitted — use score as primary status indicator
-          // taskMap may be incomplete due to RLS only showing admin's own tasks
-          // Anyone with a submitted task has submitted (some tasks may be left untouched, e.g. 8 of 10); the score row from the
-          // results view is not needed for the status, so a slow or failed results lookup no longer shows them as "Not started".
-          const status = score||tstat.submitted>0&&tstat.in_progress===0 ? 'submitted'
-                       : tstat.in_progress>0 ? 'in_progress' : 'not_started';
-          return {
-            user_id: uid,
-            users: userMap[uid]||null,
-            tasks_submitted: score?.tasks_submitted||tstat.submitted||0,
-            tasks_done: tasksDone,
-            total_attributes: score?.total_attributes||0,
-            correct_attributes: score?.correct_attributes||0,
-            accuracy_pct: score?.accuracy_pct||null,
-            cert_level: score?.cert_level||null,
-            user_status: status,
-          };
-        });
+        // 1) show names, tasks done and status straight away
+        setProgress(build({})); setFa([]); setScoreMsg("Loading scores…"); setLoad(false);
 
-        // Sort: submitted first (by accuracy desc), then in_progress, then not_started
-        enriched.sort((a,b)=>{
-          const order = {submitted:0, in_progress:1, not_started:2};
-          if(order[a.user_status]!==order[b.user_status]) return order[a.user_status]-order[b.user_status];
-          return (b.accuracy_pct||0)-(a.accuracy_pct||0);
-        });
-
-        setProgress(enriched); setFa(f||[]);
+        // 2) then fetch the scores; if that lookup is slow or fails, the list stays and a note says so
+        const forSel = sel;
+        const [{data:p,error:pe},{data:f,error:fe}] = await Promise.all([
+          sb.from("v_user_contest_accuracy").select("*").eq("contest_id",sel),
+          sb.from("v_field_accuracy").select("*").eq("contest_id",sel).order("field_accuracy_pct"),
+        ]);
+        if(pe) console.error("Progress error:",pe.message);
+        if(fe) console.error("Field accuracy error:",fe.message);
+        if (selRef.current!==forSel) return;          // admin picked another contest meanwhile
+        const scoreMap = {};
+        (p||[]).forEach(row=>{ scoreMap[row.user_id]=row; });
+        if (!pe) setProgress(build(scoreMap));
+        setFa(f||[]);
+        setScoreMsg(pe ? "Scores could not be loaded just now ("+pe.message+"). Names, tasks and status above are correct; press Refresh to try the scores again." : "");
       } else {
         const {data:rp,error:re}=await sb.rpc("contest_progress",{p_contest:sel});   // admin-only database function: tasks, status, accuracy, last activity
         if (!re&&Array.isArray(rp)) {
@@ -1901,6 +1907,7 @@ function AdminProgress() {
             )}
           </div>
           {con?.deferred_scoring&&<div className="xs m3" style={{marginBottom:8}}>Scores for this contest are provisional until you update them in the database.</div>}
+          {scoreMsg&&!load&&<div className="xs m3" style={{marginBottom:8}}>{scoreMsg}</div>}
           {load ? <div style={{textAlign:"center",padding:40}}><span className="sp"/></div> : (
             <>
               {(tab==="users"||con?.mode==="practice")&&(
