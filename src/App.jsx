@@ -1772,8 +1772,9 @@ function AdminProgress() {
           const tasksDone = tstat.submitted + tstat.in_progress;
           // If user has a score they must have submitted — use score as primary status indicator
           // taskMap may be incomplete due to RLS only showing admin's own tasks
-          const status = score ? 'submitted'
-                       : tstat.submitted>0&&tstat.in_progress===0&&tstat.not_started===0 ? 'submitted'
+          // Anyone with a submitted task has submitted (some tasks may be left untouched, e.g. 8 of 10); the score row from the
+          // results view is not needed for the status, so a slow or failed results lookup no longer shows them as "Not started".
+          const status = score||tstat.submitted>0&&tstat.in_progress===0 ? 'submitted'
                        : tstat.in_progress>0 ? 'in_progress' : 'not_started';
           return {
             user_id: uid,
@@ -2405,7 +2406,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
       setSubmitted(true);
       // Stagger score queries — random delay prevents thundering herd
       await new Promise(r=>setTimeout(r, Math.random()*3000));
-      try { const {data:s}=await sb.from("v_user_contest_accuracy").select("*").eq("contest_id",contest.id).eq("user_id",user.id).single(); if(s) setScore(s); } catch(e){}
+      if (!contest.deferred_scoring) try { const {data:s}=await sb.from("v_user_contest_accuracy").select("*").eq("contest_id",contest.id).eq("user_id",user.id).single(); if(s) setScore(s); } catch(e){}
     }
 
     // Recovery: if contest is closed and user has unsubmitted tasks with responses — auto-fix
@@ -2691,7 +2692,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
       if (contest.mode==="assessment") {
         // Stagger score queries — random delay prevents thundering herd
         await new Promise(r=>setTimeout(r, Math.random()*5000));
-        try { const {data:s} = await sb.from("v_user_contest_accuracy").select("*").eq("contest_id",contest.id).eq("user_id",user.id).single(); if(s) setScore(s); } catch(e){}
+        if (!contest.deferred_scoring) try { const {data:s} = await sb.from("v_user_contest_accuracy").select("*").eq("contest_id",contest.id).eq("user_id",user.id).single(); if(s) setScore(s); } catch(e){}
       }
       setSubmitting(false);
     } catch(e) { console.error("Auto-submit error:",e); setSubmitting(false); }
@@ -2782,7 +2783,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
     const allTaskRows = buildAllTaskRows(items);
 
     // ── PRIMARY PATH: Edge Function (server-side atomic submit) ──────────────
-    const efResult = await callSubmitEdgeFunction(allTaskRows, true, false); // no stagger — manual submit
+    const efResult = await callSubmitEdgeFunction(allTaskRows, !contest.deferred_scoring, false); // no stagger — manual submit
 
     if (efResult?.success) {
       // Edge Function succeeded — update local state and show score
@@ -2855,7 +2856,7 @@ function ContestTaskView({ contest, user, onClose, showToast }) {
     setTasks(updatedTasks);
     // Stagger score queries — random delay prevents thundering herd on contest close
     await new Promise(r=>setTimeout(r, Math.random()*3000));
-    try { const {data:s}=await sb.from("v_user_contest_accuracy").select("*").eq("contest_id",contest.id).eq("user_id",user.id).single(); if(s) setScore(s); } catch(e){}
+    if (!contest.deferred_scoring) try { const {data:s}=await sb.from("v_user_contest_accuracy").select("*").eq("contest_id",contest.id).eq("user_id",user.id).single(); if(s) setScore(s); } catch(e){}
     setSubmitted(true);
     setSubmitting(false);
   }
